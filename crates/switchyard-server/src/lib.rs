@@ -4,6 +4,7 @@
 //! Rust HTTP server for libsy algorithms.
 
 mod capabilities;
+mod claude_cli;
 pub mod config;
 mod metrics;
 mod observability;
@@ -39,7 +40,7 @@ use libsy::{LibsyError, RoutingOutcome};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use switchyard_llm_client::{AuxiliaryOperation, RunObservation, RunObserver};
+use switchyard_llm_client::{AuxiliaryOperation, RunObservation, RunObserver, SubscriptionLogin};
 use switchyard_protocol::{LlmClientError, Metadata, ModelId, Request, Usage};
 use switchyard_runner::{
     CallerAuthKind, DecisionTarget, ModelCapabilities, Route, RunOutput, Runner, RunnerError,
@@ -166,6 +167,8 @@ pub struct ServerState {
     stats: StatsAccumulator,
     routing_log: Option<SharedRoutingLog>,
     track_cache_eligibility: bool,
+    quota_login: Option<Arc<SubscriptionLogin>>,
+    quota_api_key: Option<String>,
 }
 
 #[derive(Clone)]
@@ -215,6 +218,15 @@ impl ServerState {
             runner.models().map(|model| model.algorithm),
         );
         let redactor = redaction::Redactor::new(runner.provider_api_keys());
+        let quota_login = std::env::var_os("CLAUDE_CODE_CREDENTIALS_PATH").map(|path| {
+            Arc::new(SubscriptionLogin::new(
+                switchyard_llm_client::LoginKind::ClaudeCode,
+                path,
+            ))
+        });
+        let quota_api_key = std::env::var("SWITCHYARD_API_KEY")
+            .ok()
+            .filter(|key| !key.is_empty());
         Ok(Self {
             redactor: Arc::new(redactor),
             runner: Arc::new(runner),
@@ -223,6 +235,8 @@ impl ServerState {
             stats,
             routing_log: None,
             track_cache_eligibility: tracking_enabled_from_env(),
+            quota_login,
+            quota_api_key,
         })
     }
 
@@ -504,6 +518,8 @@ pub fn build_switchyard_router(state: ServerState) -> Router {
         .route("/v1/responses/compact", post(openai_responses_compact))
         .route("/v1/models", get(models))
         .route("/v1/stats", get(get_stats))
+        .route("/v1/quota", get(get_quota))
+        .route("/v1/claude-code/chat/completions", post(claude_cli::chat))
         .route("/v1/stats/reset", post(reset_stats))
         .route("/metrics", get(prometheus_metrics))
         .route("/health", get(health));
@@ -1464,6 +1480,58 @@ async fn get_stats(State(state): State<ServerState>) -> Json<StatsSnapshot> {
     Json(state.stats.snapshot())
 }
 
+#[derive(Serialize)]
+struct QuotaResponse {
+    session_percent: f64,
+    weekly_percent: f64,
+    model_weekly_percent: f64,
+}
+
+async fn get_quota(State(state): State<ServerState>, headers: HeaderMap) -> Response {
+    let Some(expected_key) = state.quota_api_key.as_deref() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "quota endpoint not configured"})),
+        )
+            .into_response();
+    };
+    if !quota_authorized(&headers, expected_key) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "unauthorized"})),
+        )
+            .into_response();
+    }
+    let Some(login) = state.quota_login else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "Claude Code login not configured"})),
+        )
+            .into_response();
+    };
+    match login.usage(&state.fallback_http).await {
+        Ok(usage) => Json(QuotaResponse {
+            session_percent: usage.session_percent,
+            weekly_percent: usage.weekly_percent,
+            model_weekly_percent: usage.model_weekly_percent,
+        })
+        .into_response(),
+        Err(_) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": "quota provider unavailable"})),
+        )
+            .into_response(),
+    }
+}
+
+fn quota_authorized(headers: &HeaderMap, expected_key: &str) -> bool {
+    headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .is_some_and(|value| value == expected_key)
+}
+
 async fn reset_stats(State(state): State<ServerState>) -> Json<Value> {
     state.stats.reset();
     Json(json!({"status": "reset"}))
@@ -2042,5 +2110,18 @@ mod tests {
         }
         let secret: HeaderName = "authorization".parse().expect("header name");
         assert!(!should_forward_upstream_header(&secret));
+    }
+
+    #[test]
+    fn quota_endpoint_requires_bearer_key() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer quota-key"),
+        );
+        assert!(quota_authorized(&headers, "quota-key"));
+        assert!(!quota_authorized(&headers, "other-key"));
+        headers.insert("authorization", HeaderValue::from_static("Basic quota-key"));
+        assert!(!quota_authorized(&headers, "quota-key"));
     }
 }

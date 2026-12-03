@@ -105,6 +105,34 @@ responses.
 Random-route `weights` are relative, follow target order, and do not need to sum to one. Omit them
 for equal weighting. The optional `seed` reproduces the selection sequence for the same call order.
 
+## Claude Code quota and chat
+
+For a server that owns a Claude Code subscription login, set
+`CLAUDE_CODE_CREDENTIALS_PATH` to the credential file written by the Claude Code
+CLI and set `SWITCHYARD_API_KEY` to a separate key used only by trusted callers.
+The authenticated `GET /v1/quota` endpoint returns the five-hour, weekly, and
+model-scoped utilization percentages. It never returns OAuth tokens. If the
+quota service is unavailable, callers must use their configured fallback
+provider; this endpoint is not a replacement for the inference routes.
+
+For Constelação, the same server also exposes the authenticated streaming
+`POST /v1/claude-code/chat/completions`. Install the Claude Code CLI in the
+server account's PATH and sign in to the dedicated subscription. Set
+`CLAUDE_CODE_CREDENTIALS_PATH` to the absolute path to that account's
+`.credentials.json`. Run one server process per dedicated login. The server refreshes this file and
+passes only the current access token to each CLI process. Its home and config
+directories are private to that turn.
+Each turn runs the installed binary in a private temporary directory with
+tools, MCP and session persistence disabled. IDs use the catalog form,
+for example `anthropic/claude-opus-5.5`. A quota rejection before text returns
+HTTP 429 with code `claude_quota_exceeded`; a later failure is an SSE error.
+The usage chunk includes tokens. Constelação applies its catalog pricing
+when the subscription supplies no per-request monetary charge.
+
+This dedicated endpoint needs no upstream inference credentials or algorithm
+routes. A CLI-only instance can use `schema_version = 1` and empty
+`[llm_clients]`, `[targets]` and `[routes]` tables. Bind it on the private network.
+
 ## Session routing log
 
 Pass `--routing-log-file PATH` to append one JSON record after each completed routed response.

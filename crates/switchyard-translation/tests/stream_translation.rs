@@ -885,7 +885,7 @@ fn openai_chat_emits_usage_arriving_after_stop() -> TestResult {
         "object": "chat.completion.chunk",
         "model": "gpt-4o",
         "choices": [],
-        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, "cost": 0.0123}
     });
     let events = engine.translate_event(
         &mut state,
@@ -896,6 +896,7 @@ fn openai_chat_emits_usage_arriving_after_stop() -> TestResult {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["choices"], json!([]));
     assert_eq!(events[0]["usage"]["total_tokens"], 15);
+    assert_eq!(events[0]["usage"]["cost"], json!(0.0123));
     Ok(())
 }
 

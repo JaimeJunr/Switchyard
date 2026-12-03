@@ -38,6 +38,9 @@ pub struct StreamTranslationState {
     /// Set once an in-band error event was emitted; the encoder then emits nothing further.
     pub errored: bool,
     pub usage: Usage,
+    /// Provider-reported monetary cost preserved for OpenAI-compatible callers.
+    #[serde(default)]
+    pub(crate) provider_cost: Option<f64>,
 
     pub(crate) output_tokens_seen: u64,
     pub(crate) saw_backend_usage: bool,
