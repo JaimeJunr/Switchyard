@@ -25,12 +25,19 @@ type = "passthrough"
 target = "stub"
 "#,
     )?;
+    let credentials = dir.path().join(".credentials.json");
+    fs::write(&credentials, json!({"claudeAiOauth":{
+        "accessToken":"fixture-access", "refreshToken":"fixture-refresh", "expiresAt":4102444800000_u64
+    }}).to_string())?;
     let cli = dir.path().join("claude");
     fs::write(
         &cli,
         r#"#!/bin/sh
 set -eu
 test -z "${ANTHROPIC_API_KEY:-}" && test -z "${SWITCHYARD_API_KEY:-}" || exit 2
+test "${CLAUDE_CODE_OAUTH_TOKEN:-}" = fixture-access
+test "$CLAUDE_CONFIG_DIR" = "$PWD"
+test ! -e "$CLAUDE_CONFIG_DIR/.credentials.json"
 test "$CLAUDE_CODE_MAX_OUTPUT_TOKENS" = 64
 test "$(find . -maxdepth 0 -perm 0700)" = "."
 case "$*" in *--model\ claude-opus-5-5*) ;; *) exit 3;; esac
@@ -63,10 +70,7 @@ esac
             &port.to_string(),
         ])
         .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
-        .env(
-            "CLAUDE_CODE_CREDENTIALS_PATH",
-            dir.path().join(".credentials.json"),
-        )
+        .env("CLAUDE_CODE_CREDENTIALS_PATH", &credentials)
         .env("SWITCHYARD_API_KEY", "fixture")
         .env("ANTHROPIC_API_KEY", "unused")
         .kill_on_drop(true)

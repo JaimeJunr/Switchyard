@@ -119,7 +119,9 @@ For Constelação, the same server also exposes the authenticated streaming
 `POST /v1/claude-code/chat/completions`. Install the Claude Code CLI in the
 server account's PATH and sign in to the dedicated subscription. Set
 `CLAUDE_CODE_CREDENTIALS_PATH` to the absolute path to that account's
-`.credentials.json`. The server uses its parent as the CLI config directory.
+`.credentials.json`. Run one server process per dedicated login. The server refreshes this file and
+passes only the current access token to each CLI process. Its home and config
+directories are private to that turn.
 Each turn runs the installed binary in a private temporary directory with
 tools, MCP and session persistence disabled. IDs use the catalog form,
 for example `anthropic/claude-opus-5.5`. A quota rejection before text returns

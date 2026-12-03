@@ -148,6 +148,11 @@ impl SubscriptionLogin {
         &self.path
     }
 
+    /// Access token for a short-lived CLI child. Only this login owns the refresh token.
+    pub async fn cli_access_token(&self, http: &reqwest::Client) -> Result<String> {
+        Ok(self.access_token(http).await?.access_token)
+    }
+
     /// Reads subscription quota windows using the same OAuth session as inference.
     pub async fn usage(&self, http: &reqwest::Client) -> Result<SubscriptionUsage> {
         let token = self.access_token(http).await?;
@@ -677,6 +682,44 @@ mod tests {
         // A second refresh would spend the rotated refresh token and log the CLI out.
         assert_eq!(first?.access_token, "new-access");
         assert_eq!(second?.access_token, "new-access");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn quota_and_cli_share_a_single_rotating_refresh() -> Result<()> {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "renewed", "refresh_token": "rotated", "expires_in": 3600
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::header(
+                "authorization",
+                "Bearer renewed",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "five_hour":{"utilization":0}, "seven_day":{"utilization":12}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let path = temp_file("quota-and-cli", &claude_file(0));
+        let login = SubscriptionLogin::with_urls(
+            LoginKind::ClaudeCode,
+            &path,
+            &server.uri(),
+            &server.uri(),
+        );
+        let http = reqwest::Client::new();
+        let (usage, child_token) = tokio::join!(login.usage(&http), login.cli_access_token(&http));
+        let saved = read_json(&path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(usage?.weekly_percent, 12.0);
+        assert_eq!(child_token?, "renewed");
+        assert_eq!(saved["claudeAiOauth"]["refreshToken"], "rotated");
         Ok(())
     }
 

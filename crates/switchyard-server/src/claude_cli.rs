@@ -121,7 +121,12 @@ pub(super) async fn chat(
         .quota_login
         .ok_or_else(|| failure(StatusCode::SERVICE_UNAVAILABLE, "cli_not_configured"))?;
     chat.validate()?;
-    let mut run = Run::start(&chat, &chat.cli_model()?, login.path()).await?;
+    let model = chat.cli_model()?;
+    let token = login
+        .cli_access_token(&state.fallback_http)
+        .await
+        .map_err(|_| cli_error())?;
+    let mut run = Run::start(&chat, &model, &token).await?;
     // Até o primeiro delta ainda podemos devolver HTTP 429 e trocar de provedor.
     let first = run.next().await?;
     Ok(Sse::new(async_stream::stream! {
@@ -145,7 +150,7 @@ struct Run {
 }
 
 impl Run {
-    async fn start(chat: &Chat, model: &str, credentials: &Path) -> Result<Self, Failure> {
+    async fn start(chat: &Chat, model: &str, token: &str) -> Result<Self, Failure> {
         let mut workspace = tempfile::Builder::new();
         #[cfg(unix)]
         {
@@ -153,19 +158,9 @@ impl Run {
             workspace.permissions(std::fs::Permissions::from_mode(0o700));
         }
         let dir = workspace.tempdir().map_err(|_| cli_error())?;
-        if !credentials.is_absolute()
-            || credentials
-                .file_name()
-                .is_none_or(|name| name != ".credentials.json")
-        {
-            return Err(failure(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "invalid_cli_config_dir",
-            ));
-        }
         let mut cmd = Command::new("claude");
         cmd.current_dir(dir.path()).env_clear();
-        for key in ["PATH", "HOME", "LANG", "TZ"] {
+        for key in ["PATH", "LANG", "TZ"] {
             if let Some(value) = env::var_os(key) {
                 cmd.env(key, value);
             }
@@ -173,7 +168,10 @@ impl Run {
         // O prompt de sistema pode conter dados de usuário. Não colocá-lo no argv.
         let system_path = dir.path().join("system.txt");
         chat.write_system_prompt(&system_path).await?;
-        cmd.env("CLAUDE_CONFIG_DIR",credentials.parent().ok_or_else(cli_error)?)
+        // Apenas o processo do servidor renova o login. O CLI recebe o acesso deste turno.
+        cmd.env("HOME", dir.path())
+            .env("CLAUDE_CONFIG_DIR", dir.path())
+            .env("CLAUDE_CODE_OAUTH_TOKEN", token)
             .env("CLAUDE_CODE_MAX_OUTPUT_TOKENS", chat.max_tokens.to_string())
             .env("CLAUDE_CODE_EXTRA_BODY",chat.generation().to_string())
             .args(["-p","--restricted","--tools","","--strict-mcp-config","--disable-slash-commands",
