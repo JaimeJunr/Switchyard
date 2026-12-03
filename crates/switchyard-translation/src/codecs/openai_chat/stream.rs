@@ -85,6 +85,7 @@ fn decode_openai_chat_stream(
     }
 
     if let Some(usage) = object.get("usage").and_then(Value::as_object) {
+        state.provider_cost = usage.get("cost").and_then(Value::as_f64);
         let usage = openai_usage(usage);
         state.usage = usage.clone();
         state.saw_backend_usage = true;
@@ -456,6 +457,9 @@ fn openai_usage_value(state: &StreamTranslationState) -> Value {
             "cached_tokens": cache_read_tokens,
             "cache_creation_tokens": cache_creation_tokens,
         });
+    }
+    if let Some(cost) = state.provider_cost {
+        usage["cost"] = json!(cost);
     }
     usage
 }

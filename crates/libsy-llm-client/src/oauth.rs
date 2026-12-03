@@ -22,6 +22,7 @@ pub(crate) const CLAUDE_CODE_OAUTH_BETA: &str = "oauth-2025-04-20";
 /// Anthropic only serves subscription tokens to requests whose system prompt starts with this.
 pub(crate) const CLAUDE_CODE_IDENTITY: &str =
     "You are Claude Code, Anthropic's official CLI for Claude.";
+const CLAUDE_CODE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 /// Client name the ChatGPT Codex backend expects in the `originator` header.
 pub(crate) const CODEX_ORIGINATOR: &str = "codex_cli_rs";
 
@@ -86,7 +87,16 @@ pub struct SubscriptionLogin {
     kind: LoginKind,
     path: PathBuf,
     token_url: String,
+    usage_url: String,
     state: tokio::sync::Mutex<LoginState>,
+}
+
+/// Subscription quota windows reported by Claude Code's account usage service.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SubscriptionUsage {
+    pub session_percent: f64,
+    pub weekly_percent: f64,
+    pub model_weekly_percent: f64,
 }
 
 #[derive(Default)]
@@ -101,18 +111,29 @@ struct LoginState {
 impl SubscriptionLogin {
     /// A login backed by the credential file at `path`.
     pub fn new(kind: LoginKind, path: impl Into<PathBuf>) -> Self {
-        Self::with_token_url(kind, path, kind.token_url())
+        Self::with_urls(kind, path, kind.token_url(), CLAUDE_CODE_USAGE_URL)
     }
 
+    #[cfg(test)]
     pub(crate) fn with_token_url(
         kind: LoginKind,
         path: impl Into<PathBuf>,
         token_url: &str,
     ) -> Self {
+        Self::with_urls(kind, path, token_url, CLAUDE_CODE_USAGE_URL)
+    }
+
+    fn with_urls(
+        kind: LoginKind,
+        path: impl Into<PathBuf>,
+        token_url: &str,
+        usage_url: &str,
+    ) -> Self {
         Self {
             kind,
             path: path.into(),
             token_url: token_url.to_string(),
+            usage_url: usage_url.to_string(),
             state: tokio::sync::Mutex::default(),
         }
     }
@@ -125,6 +146,39 @@ impl SubscriptionLogin {
     /// The credential file path.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Reads subscription quota windows using the same OAuth session as inference.
+    pub async fn usage(&self, http: &reqwest::Client) -> Result<SubscriptionUsage> {
+        let token = self.access_token(http).await?;
+        let response = http
+            .get(&self.usage_url)
+            .bearer_auth(&token.access_token)
+            .header("anthropic-beta", CLAUDE_CODE_OAUTH_BETA)
+            .send()
+            .await
+            .map_err(|error| LlmClientError::Transport {
+                source: Box::new(error),
+            })?;
+        let status = response.status();
+        let body: Value = response
+            .json()
+            .await
+            .map_err(|error| LlmClientError::Transport {
+                source: Box::new(error),
+            })?;
+        if !status.is_success() {
+            if matches!(
+                status,
+                reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+            ) {
+                self.reject(&token.access_token).await;
+            }
+            return Err(LlmClientError::InvalidRequest {
+                message: format!("subscription usage returned HTTP {status}"),
+            });
+        }
+        parse_usage(&body)
     }
 
     /// A current access token, refreshing and saving it when it is about to expire.
@@ -314,6 +368,32 @@ impl SubscriptionLogin {
     }
 }
 
+fn parse_usage(body: &Value) -> Result<SubscriptionUsage> {
+    let window = |name: &str| {
+        body.get(name)
+            .and_then(|value| value.get("utilization"))
+            .and_then(Value::as_f64)
+            .filter(|percent| (0.0..=100.0).contains(percent))
+            .ok_or_else(|| LlmClientError::InvalidRequest {
+                message: format!("subscription usage missing {name}.utilization"),
+            })
+    };
+    let session_percent = window("five_hour")?;
+    let weekly_percent = window("seven_day")?;
+    let model_weekly_percent = ["seven_day_opus", "seven_day_sonnet"]
+        .into_iter()
+        .filter(|name| !body[name].is_null())
+        .map(window)
+        .try_fold(weekly_percent, |highest, value| {
+            value.map(|v| v.max(highest))
+        })?;
+    Ok(SubscriptionUsage {
+        session_percent,
+        weekly_percent,
+        model_weekly_percent,
+    })
+}
+
 impl fmt::Debug for SubscriptionLogin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SubscriptionLogin")
@@ -460,6 +540,54 @@ mod tests {
         let token = login.access_token(&reqwest::Client::new()).await;
         let _ = std::fs::remove_file(&path);
         assert_eq!(token?.access_token, "old-access");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn usage_reads_subscription_windows_without_exposing_token() -> Result<()> {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::header(
+                "authorization",
+                "Bearer old-access",
+            ))
+            .and(wiremock::matchers::header(
+                "anthropic-beta",
+                "oauth-2025-04-20",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "five_hour": {"utilization": 31.5},
+                "seven_day": {"utilization": 44.0},
+                "seven_day_opus": {"utilization": 52.0}
+            })))
+            .mount(&server)
+            .await;
+        let path = temp_file("usage", &claude_file(now_ms() + 3_600_000));
+        let login = SubscriptionLogin::with_urls(
+            LoginKind::ClaudeCode,
+            &path,
+            "http://127.0.0.1:9",
+            &format!("{}/api/oauth/usage", server.uri()),
+        );
+
+        let usage = login.usage(&reqwest::Client::new()).await;
+        let _ = std::fs::remove_file(&path);
+        let usage = usage?;
+        assert_eq!(usage.session_percent, 31.5);
+        assert_eq!(usage.weekly_percent, 44.0);
+        assert_eq!(usage.model_weekly_percent, 52.0);
+        Ok(())
+    }
+
+    #[test]
+    fn quota_uses_most_constrained_model_window_even_with_null_opus() -> Result<()> {
+        for opus in [Value::Null, json!({"utilization": 33.0})] {
+            let usage = parse_usage(&json!({
+                "five_hour": {"utilization": 2.0}, "seven_day": {"utilization": 25.0},
+                "seven_day_opus": opus, "seven_day_sonnet": {"utilization": 91.0}
+            }))?;
+            assert_eq!(usage.model_weekly_percent, 91.0);
+        }
         Ok(())
     }
 
