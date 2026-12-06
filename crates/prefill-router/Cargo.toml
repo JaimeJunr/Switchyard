@@ -14,11 +14,11 @@ rust-version.workspace = true
 [dependencies]
 async-trait.workspace = true
 libsy = { package = "switchyard-libsy", path = "../libsy", version = "0.3.0" }
-pyo3 = { version = "0.28.3", features = ["auto-initialize"] }
+pyo3 = { version = "0.29.0", features = ["auto-initialize"] }
 switchyard-protocol.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
 [build-dependencies]
-pyo3-build-config = "0.28.3"
+pyo3-build-config = "0.29.0"
